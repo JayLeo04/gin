@@ -231,6 +231,78 @@ func TestLoggerWithConfigFormatting(t *testing.T) {
 	assert.Equal(t, gotKeys, gotParam.Keys)
 }
 
+func TestLoggerRedactsSensitiveQueryParams(t *testing.T) {
+	buffer := new(strings.Builder)
+	router := New()
+	router.Use(LoggerWithWriter(buffer))
+	router.GET("/example", func(c *Context) {})
+
+	PerformRequest(router, http.MethodGet, "/example?foo=bar&token=s3cr3t&password=pass123")
+	logLine := buffer.String()
+
+	assert.Contains(t, logLine, "/example")
+	assert.Contains(t, logLine, "foo=bar")
+	assert.Contains(t, logLine, "token="+logRedactedValue)
+	assert.Contains(t, logLine, "password="+logRedactedValue)
+	assert.Contains(t, logLine, logRedactedValue)
+	assert.NotContains(t, logLine, "s3cr3t")
+	assert.NotContains(t, logLine, "pass123")
+}
+
+func TestLoggerRedactsSensitiveQueryParamsEdgeCases(t *testing.T) {
+	buffer := new(strings.Builder)
+	router := New()
+	router.Use(LoggerWithWriter(buffer))
+	router.GET("/example", func(c *Context) {})
+
+	PerformRequest(router, http.MethodGet, "/example?access_token&foo=&token=%ZZ&bar=bearer%20abc")
+	logLine := buffer.String()
+
+	assert.Contains(t, logLine, "/example")
+	assert.Contains(t, logLine, "foo=")
+	assert.Contains(t, logLine, "access_token="+logRedactedValue)
+	assert.Contains(t, logLine, "token="+logRedactedValue)
+	assert.Contains(t, logLine, "bar="+logRedactedValue)
+	assert.NotContains(t, logLine, "%ZZ")
+	assert.NotContains(t, logLine, "bearer abc")
+}
+
+func TestLoggerSanitizesRequestHeadersInFormatterParams(t *testing.T) {
+	buffer := new(strings.Builder)
+	router := New()
+	router.Use(LoggerWithConfig(LoggerConfig{
+		Output: buffer,
+		Formatter: func(param LogFormatterParams) string {
+			return fmt.Sprintf("auth=%q cookie=%q apikey=%q path=%q\n",
+				param.Request.Header.Get("Authorization"),
+				param.Request.Header.Get("Cookie"),
+				param.Request.Header.Get("X-Api-Key"),
+				param.Path,
+			)
+		},
+	}))
+	router.GET("/example", func(c *Context) {})
+
+	PerformRequest(
+		router,
+		http.MethodGet,
+		"/example?token=abc",
+		header{Key: "Authorization", Value: "Bearer secret-token"},
+		header{Key: "Cookie", Value: "sessionid=s3cr3t"},
+		header{Key: "X-Api-Key", Value: "key123"},
+	)
+
+	logLine := buffer.String()
+	assert.Contains(t, logLine, `auth="`+logRedactedValue+`"`)
+	assert.Contains(t, logLine, `cookie="`+logRedactedValue+`"`)
+	assert.Contains(t, logLine, `apikey="`+logRedactedValue+`"`)
+	assert.Contains(t, logLine, `path="/example?token=`+logRedactedValue+`"`)
+	assert.NotContains(t, logLine, "secret-token")
+	assert.NotContains(t, logLine, "sessionid=s3cr3t")
+	assert.NotContains(t, logLine, "key123")
+	assert.NotContains(t, logLine, "token=abc")
+}
+
 func TestDefaultLogFormatter(t *testing.T) {
 	timeStamp := time.Unix(1544173902, 0).UTC()
 

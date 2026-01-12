@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/mattn/go-isatty"
@@ -34,6 +36,191 @@ const (
 )
 
 var consoleColorMode = autoColor
+
+const logRedactedValue = "[REDACTED]"
+
+var logSensitiveKeyExact = map[string]struct{}{
+	"access_token":  {},
+	"api_key":       {},
+	"apikey":        {},
+	"auth":          {},
+	"authorization": {},
+	"cookie":        {},
+	"id_token":      {},
+	"jwt":           {},
+	"passwd":        {},
+	"password":      {},
+	"pwd":           {},
+	"refresh_token": {},
+	"secret":        {},
+	"session":       {},
+	"sessionid":     {},
+	"sid":           {},
+	"signature":     {},
+	"token":         {},
+	"x-api-key":     {},
+	"x-auth-token":  {},
+	"x-csrf-token":  {},
+	"x-xsrf-token":  {},
+}
+
+var logSensitiveKeyFragments = []string{
+	"password",
+	"passwd",
+	"pwd",
+	"token",
+	"secret",
+	"apikey",
+	"api_key",
+	"session",
+	"jwt",
+	"signature",
+}
+
+func isLogKeyBoundaryByte(b byte) bool {
+	switch b {
+	case '_', '-', '.', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+func isSensitiveLogKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return false
+	}
+	if _, ok := logSensitiveKeyExact[k]; ok {
+		return true
+	}
+	for _, frag := range logSensitiveKeyFragments {
+		for idx := strings.Index(k, frag); idx != -1; {
+			beforeOK := idx == 0 || isLogKeyBoundaryByte(k[idx-1])
+			afterIdx := idx + len(frag)
+			afterOK := afterIdx == len(k) || isLogKeyBoundaryByte(k[afterIdx])
+			if beforeOK && afterOK {
+				return true
+			}
+			next := strings.Index(k[idx+1:], frag)
+			if next == -1 {
+				break
+			}
+			idx = idx + 1 + next
+		}
+	}
+	return false
+}
+
+func isBase64URLTokenPart(s string) bool {
+	if len(s) < 10 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9':
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func looksLikeSensitiveLogValue(value string) bool {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return false
+	}
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "basic ") {
+		return true
+	}
+	parts := strings.Split(v, ".")
+	return len(parts) == 3 && isBase64URLTokenPart(parts[0]) && isBase64URLTokenPart(parts[1]) && isBase64URLTokenPart(parts[2])
+}
+
+func sanitizeLogRawQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, "&")
+	for i := range parts {
+		part := parts[i]
+		if part == "" {
+			continue
+		}
+		keyPart, valPart, hasEq := strings.Cut(part, "=")
+		keyForMatch, err := url.QueryUnescape(keyPart)
+		if err != nil {
+			keyForMatch = keyPart
+		}
+		if isSensitiveLogKey(keyForMatch) {
+			parts[i] = keyPart + "=" + logRedactedValue
+			continue
+		}
+		if !hasEq {
+			continue
+		}
+		valForMatch, err := url.QueryUnescape(valPart)
+		if err != nil {
+			valForMatch = valPart
+		}
+		if looksLikeSensitiveLogValue(valForMatch) {
+			parts[i] = keyPart + "=" + logRedactedValue
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+func sanitizeLogHeaders(headers http.Header) http.Header {
+	if headers == nil {
+		return nil
+	}
+	dst := headers.Clone()
+	for key := range dst {
+		if isSensitiveLogKey(key) || strings.EqualFold(key, "Proxy-Authorization") || strings.EqualFold(key, "Set-Cookie") {
+			dst[key] = []string{logRedactedValue}
+			continue
+		}
+		values := dst.Values(key)
+		for idx := range values {
+			if looksLikeSensitiveLogValue(values[idx]) {
+				values[idx] = logRedactedValue
+			}
+		}
+		if len(values) > 0 {
+			dst[key] = values
+		}
+	}
+	return dst
+}
+
+func sanitizeLogRequest(req *http.Request, path, sanitizedRawQuery string) *http.Request {
+	if req == nil {
+		return nil
+	}
+	reqCopy := new(http.Request)
+	*reqCopy = *req
+	reqCopy.Header = sanitizeLogHeaders(req.Header)
+	if req.URL != nil {
+		urlCopy := *req.URL
+		urlCopy.Path = path
+		urlCopy.RawQuery = sanitizedRawQuery
+		if urlCopy.User != nil {
+			username := urlCopy.User.Username()
+			if _, hasPassword := urlCopy.User.Password(); hasPassword {
+				urlCopy.User = url.UserPassword(username, logRedactedValue)
+			}
+		}
+		reqCopy.URL = &urlCopy
+		reqCopy.RequestURI = urlCopy.RequestURI()
+	}
+	return reqCopy
+}
 
 // LoggerConfig defines the config for Logger middleware.
 type LoggerConfig struct {
@@ -281,8 +468,14 @@ func LoggerWithConfig(conf LoggerConfig) HandlerFunc {
 			return
 		}
 
+		sanitizedRaw := sanitizeLogRawQuery(raw)
+		pathForLog := path
+		if raw != "" {
+			pathForLog = path + "?" + sanitizedRaw
+		}
+
 		param := LogFormatterParams{
-			Request: c.Request,
+			Request: sanitizeLogRequest(c.Request, path, sanitizedRaw),
 			isTerm:  isTerm,
 			Keys:    c.Keys,
 		}
@@ -298,11 +491,7 @@ func LoggerWithConfig(conf LoggerConfig) HandlerFunc {
 
 		param.BodySize = c.Writer.Size()
 
-		if raw != "" {
-			path = path + "?" + raw
-		}
-
-		param.Path = path
+		param.Path = pathForLog
 
 		fmt.Fprint(out, formatter(param))
 	}
